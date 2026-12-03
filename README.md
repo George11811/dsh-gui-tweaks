@@ -9,7 +9,7 @@ bundle。
 |---|---|---|---|---|
 | 文件过滤：@ 补全 + 右侧栏「文件」树按 gitignore 规则隐藏文件 | `fileFilter` | 开 | 包 `fileReferences.list` / `workspaceFiles.list`，另拦 `/sidebar/api/fs.tree` | 无（界面就是包页面的配置表单） |
 | 右侧栏「书签」标签页 | `bookmarks` | 开 | `/api/browser-bookmarks/*` + `browser-bookmarks.json` | 标签页类型 + 会话头按钮 |
-| 会话行 / 已归档会话行的删除按钮 | `sessionDelete` | 开 | `/api/session-admin/delete` | CSS-module 后缀 + fiber 定位插按钮 |
+| 会话行（含已归档会话）的删除按钮 | `sessionDelete` | 开 | `/api/session-admin/delete`；包 `sessionQuery.listSessions` / `searchSessions` 把删掉的 id 从列表与搜索里滤掉 | CSS-module 后缀 + fiber 定位插按钮；删成功后另用 CSS 藏掉兜底的行 |
 | 左右两栏整体对调 | `sidebarSwap` | 开 | 无 | 改 AppFrame 三列网格 + 「设置 → 通用」开关 |
 | 工作区目录在系统文件管理器里打开 | `workspaceReveal` | 开 | 无（复用官方 Session Remote 的 `openWorkspacePath`） | 工作区行「...」菜单里补一项 |
 | 排除表（`fileFilter` 用） | `exclude` | `['*.meta']` | 判定器 | 同一张表单 |
@@ -35,6 +35,40 @@ bundle。
 
 `installWorkspaceReveal` 上挂了一个测试钩子 `apply.__test.workspacePathOf`，供
 `tools/smoke.mjs` 用假 fiber 链钉住「由最近的行 props 决定」这条规则。
+
+## 「删除会话」为什么删完还要自己藏行
+
+宿主 `session.list` 返回的是 **`attached ∪ persisted`**（`dsh-api-session-controller`
+的 `list.ts` 原话是 "every visible attached and persisted Session"），而 attach 过的
+Session 只在**宿主进程结束**时才消失。所以 0.2.x 之后，只删掉
+`sessions/<project>/<sessionId>/` 与 `storages/session_projcache/sessions/<id>.json`
+已经不足以让会话消失 —— 侧栏那一行还在，刷新页面也还在，**内容搜索照样能命中**
+（搜索索引把 live Session 收在 `temp.live_docs` 里，和磁盘无关）。浏览器插件拿不到
+detach 的能力（`AgentHandle.dispose()` 只给创建者），所以分两层收：
+
+宿主一层（正解，管列表也管搜索）：`lib/features/session-delete.js` 把删掉的 id 记在
+模块级集合里，用 `ctx.inject(['sessionQuery'], …)` 包住 `listSessions` 与
+`searchSessions` 两个方法，把它们的结果里这些 id 剔掉。这是唯一的公共收口：
+`list.ts` 先问 `sessionQuery.listSessions()` 要可见 id，再拿同一个 provider 的
+`searchSessions()` 结果，`!visibleIds.has(hit.header.id)` 的命中直接丢，所以过滤
+列表就等于过滤搜索。集合只在宿主进程内有效 —— 正好对上它替代的那个 attachment；
+进程重启后日志和 attachment 都不在了，也就不需要过滤。包装在卸载时恢复原方法
+（原地字段写回、原型方法则删掉影子字段）。
+
+浏览器一层（兜底）：删成功（含宿主返回 `not-found`，即日志已经不在了）就把这个 id 记进
+`localStorage['dsh-session-delete:hidden']`，并生成一条
+`[data-row-key="session:<id>"]{display:none!important}` 规则；行在任何一次重渲染和
+刷新之后都不再出现，插件卸载时规则随之撤掉。宿主那层没装上（或旧版本没有
+`sessionQuery`）时，至少行不会回来。
+
+历史遗留的「日志已删、行还在、还能搜到」的会话，再点一次删除即可（宿主返回
+not-found 也算成功，会同时进两张表）。真正干净的修法是上游提供 `session.delete`，
+把这套过滤搬进内核。
+
+`tools/verify-session-delete.mjs` 用一个能跑 `[class*=…]` / `[data-…]` 选择器的迷你
+DOM 驱动真实流程：插按钮 → 确认 → 成功藏行；`not-found` 也藏行；被拒时才留在原地并
+显示原因。`tools/smoke.mjs` 则钉住宿主那层：删掉的 id 从 `listSessions` 与
+`searchSessions` 一起消失、被拒（运行中）时不过滤、卸载后方法恢复。
 
 ## 为什么只有一个开关，五个功能还是能分别关
 
@@ -76,6 +110,7 @@ lib/client.js                          产物，随包提交，不要直接编�
 node tools/build-client.mjs           # 重新拼 lib/client.js
 node tools/build-client.mjs --check   # 只检查产物是否过期
 node tools/smoke.mjs                  # 冒烟测试：宿主路由/过滤 + 客户端挂载/开关
+node tools/verify-session-delete.mjs  # 行为测试：删除 → 藏行 / not-found / 被拒
 ```
 
 `tools/smoke.mjs` 用桩 context 跑两半：宿主侧按开关核对四条路由、两个包装器与

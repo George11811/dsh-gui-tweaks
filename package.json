@@ -15,7 +15,8 @@
   },
   "scripts": {
     "build": "node tools/build-client.mjs",
-    "smoke": "node tools/smoke.mjs"
+    "smoke": "node tools/smoke.mjs",
+    "verify": "node tools/verify-session-delete.mjs"
   },
   "dsh": {
     "bundle": {

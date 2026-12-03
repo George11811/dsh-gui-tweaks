@@ -39,9 +39,11 @@ async function check(label, body) {
 
 // ------------------------------------------------------------------ host half
 /** Build a stub host context and run the merged host half against it. */
-async function runHost(config) {
+async function runHost(config, overrides = {}) {
 	const routes = []
 	const effects = []
+	const disposers = []
+	const agents = new Map()
 	const server = {
 		register(route) {
 			routes.push(route)
@@ -52,6 +54,23 @@ async function runHost(config) {
 	const services = {
 		fileReferences: { list: async () => [{ path: 'Assets/a.meta' }, { path: 'Assets/a.cs' }] },
 		workspaceFiles: { list: async () => ({ entries: [{ name: 'a.meta' }, { name: 'Assets' }] }) },
+		// The shared Session query provider the list and the content search both use.
+		sessionQuery: {
+			listSessions: async () => [
+				{ header: { id: 'session-keep' } },
+				{ header: { id: 'session-busy' } },
+				{ header: { id: 'session-gone' } },
+			],
+			searchSessions: async () => ({
+				items: [
+					{ header: { id: 'session-keep' } },
+					{ header: { id: 'session-busy' } },
+					{ header: { id: 'session-gone' } },
+				],
+				hasMore: false,
+			}),
+		},
+		...overrides,
 	}
 	const ctx = {
 		webServer: server,
@@ -60,12 +79,39 @@ async function runHost(config) {
 			effects.push(label)
 			return callback() ?? (() => {})
 		},
-		inject: (names, callback) => callback({ get: (name) => services[name] }),
-		get: () => undefined,
+		inject: (names, callback) => {
+			const dispose = callback({ get: (name) => services[name] })
+			if (typeof dispose === 'function') disposers.push(dispose)
+			return dispose
+		},
+		get: (name) => (name === 'agents' ? { get: (id) => agents.get(id) } : undefined),
 	}
 	const { apply } = await import(pathToFileURL(join(ROOT, 'lib', 'index.js')).href)
 	apply(ctx, config)
-	return { routes, server, originalRegister, services, effects }
+	return { routes, server, originalRegister, services, effects, disposers, agents }
+}
+
+/**
+ * POST one delete through the captured route.
+ * @param routes - routes the host half registered.
+ * @param sessionId - id to delete (nothing on disk in a test run).
+ * @returns the response status and decoded body.
+ */
+async function callDelete(routes, sessionId) {
+	const route = routes.find((item) => item.path === '/api/session-admin/delete')
+	assert.ok(route, 'the delete route must be registered')
+	const req = (async function* () {
+		yield Buffer.from(JSON.stringify({ sessionId }))
+	})()
+	const res = {
+		statusCode: 0,
+		setHeader() {},
+		end(payload) {
+			this.body = payload
+		},
+	}
+	await route.handler(req, res)
+	return { status: res.statusCode, body: res.body === undefined ? undefined : JSON.parse(res.body) }
 }
 
 console.log('host half (lib/index.js)')
@@ -115,6 +161,69 @@ const hostAllOff = await runHost({ fileFilter: false, bookmarks: false, sessionD
 await check('三个宿主开关全关时没有任何路由', () => {
 	assert.deepEqual(hostAllOff.routes, [])
 	assert.equal(hostAllOff.server.register, hostAllOff.originalRegister)
+})
+
+// ------------------------------------------------- deleted sessions leave the query
+const hostQuery = await runHost(undefined)
+await check('删掉的会话从 session.list 与内容搜索里一起消失', async () => {
+	const before = await hostQuery.services.sessionQuery.listSessions()
+	const beforeSearch = await hostQuery.services.sessionQuery.searchSessions({ query: 'x' })
+	assert.ok(before.some((record) => record.header.id === 'session-gone'), 'fixture must start with the session listed')
+	assert.ok(beforeSearch.items.some((hit) => hit.header.id === 'session-gone'), 'fixture must start with it searchable')
+
+	// A fabricated id: nothing on disk, so the route answers not-found — and that
+	// is exactly the "log is already gone but the Session stays attached" case.
+	const removed = await callDelete(hostQuery.routes, 'session-gone')
+	assert.equal(removed.status, 404)
+	assert.equal(removed.body.error, 'not-found')
+
+	const after = await hostQuery.services.sessionQuery.listSessions()
+	const afterSearch = await hostQuery.services.sessionQuery.searchSessions({ query: 'x' })
+	assert.deepEqual(after.map((record) => record.header.id), ['session-keep', 'session-busy'])
+	assert.deepEqual(afterSearch.items.map((hit) => hit.header.id), ['session-keep', 'session-busy'])
+})
+
+await check('正在运行的会话被拒，且不会进入过滤表', async () => {
+	const hostBusy = await runHost(undefined)
+	hostBusy.agents.set('session-busy', { status: 'running' })
+	const refused = await callDelete(hostBusy.routes, 'session-busy')
+	assert.equal(refused.status, 409)
+	assert.equal(refused.body.error, 'session-running')
+	const listed = await hostBusy.services.sessionQuery.listSessions()
+	assert.ok(listed.some((record) => record.header.id === 'session-busy'), 'a refused delete filters nothing')
+})
+
+await check('卸载后恢复被包装的 sessionQuery 方法', async () => {
+	// A plain-object provider (own methods) and a class instance (prototype methods)
+	// take different restore paths; the real service is the latter.
+	class ProtoQuery {
+		async listSessions() {
+			return [{ header: { id: 'session-keep' } }, { header: { id: 'session-gone' } }]
+		}
+
+		async searchSessions() {
+			return { items: [], hasMore: false }
+		}
+	}
+	const proto = new ProtoQuery()
+	const hostProto = await runHost(undefined, { sessionQuery: proto })
+	assert.equal(Object.hasOwn(proto, 'listSessions'), true, 'the wrapper shadows the prototype method')
+	for (const dispose of hostProto.disposers.reverse()) dispose()
+	assert.equal(Object.hasOwn(proto, 'listSessions'), false, 'the shadow must be dropped')
+	assert.deepEqual(
+		(await proto.listSessions()).map((record) => record.header.id),
+		['session-keep', 'session-gone'],
+	)
+
+	const hostOwn = await runHost(undefined)
+	const query = hostOwn.services.sessionQuery
+	const wrapped = query.listSessions
+	for (const dispose of hostOwn.disposers.reverse()) dispose()
+	assert.notEqual(query.listSessions, wrapped, 'the wrapper must be removed')
+	assert.deepEqual(
+		(await query.listSessions()).map((record) => record.header.id),
+		['session-keep', 'session-busy', 'session-gone'],
+	)
 })
 
 // ---------------------------------------------------------------- client half
