@@ -8,6 +8,8 @@
  * 会被 client-modules 直接判错），所以四个功能在这里汇成一个 cordis 条目：
  *
  *   - 包页面上的配置表单**永远**挂载 —— 开关关掉之后，总得还有地方打开。
+ *   - 上下分栏（stackSplit）也常驻：它没有宿主 Config 字段，开关是「设置 → 通用」里
+ *     一行、记在本机浏览器；挂成子 fiber 只是为了卸载组合包时能一起收回 DOM 覆写。
  *   - 三个浏览器功能按配置里的同名开关，用 ctx.plugin(...) 挂成子 fiber；关掉就是
  *     fiber.dispose()，它注册的 DOM、slot、locale 文案随 fiber 一起回收。
  *   - 设置镜像还没到位时全部放行，行为与合并前一致。
@@ -156,10 +158,17 @@ window.__ModuleLoader__.load({
 			attempt()
 		}
 
-		/** 条目入口：配置表单常驻，三个浏览器功能按开关挂载。 */
+		/** 条目入口：配置表单与上下分栏常驻，三个浏览器功能按开关挂载。 */
 		function apply(ctx) {
 			installConfigForm(ctx)
 			watchConfig(ctx)
+			// 上下分栏不进 FEATURES：那张表的 key 就是宿主 Config 的字段名，而这一项是纯浏览器
+			// 功能，开关放在「设置 → 通用」里（记在本机浏览器，改完不用重挂 Loader 行）。
+			ctx.plugin({
+				name: PACKAGE + '/stackSplit',
+				inject: ['slots', 'locale'],
+				apply: installStackSplit,
+			})
 		}
 
 		exports.apply = apply

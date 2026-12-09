@@ -92,16 +92,17 @@ async function runHost(config, overrides = {}) {
 }
 
 /**
- * POST one delete through the captured route.
+ * POST one body through a captured route.
  * @param routes - routes the host half registered.
- * @param sessionId - id to delete (nothing on disk in a test run).
+ * @param path - exact route path.
+ * @param body - JSON body to send.
  * @returns the response status and decoded body.
  */
-async function callDelete(routes, sessionId) {
-	const route = routes.find((item) => item.path === '/api/session-admin/delete')
-	assert.ok(route, 'the delete route must be registered')
+async function callRoute(routes, path, body = {}) {
+	const route = routes.find((item) => item.path === path)
+	assert.ok(route, `the route ${path} must be registered`)
 	const req = (async function* () {
-		yield Buffer.from(JSON.stringify({ sessionId }))
+		yield Buffer.from(JSON.stringify(body))
 	})()
 	const res = {
 		statusCode: 0,
@@ -112,6 +113,16 @@ async function callDelete(routes, sessionId) {
 	}
 	await route.handler(req, res)
 	return { status: res.statusCode, body: res.body === undefined ? undefined : JSON.parse(res.body) }
+}
+
+/**
+ * POST one delete through the captured route.
+ * @param routes - routes the host half registered.
+ * @param sessionId - id to delete (nothing on disk in a test run).
+ * @returns the response status and decoded body.
+ */
+async function callDelete(routes, sessionId) {
+	return callRoute(routes, '/api/session-admin/delete', { sessionId })
 }
 
 console.log('host half (lib/index.js)')
@@ -145,22 +156,51 @@ await check('默认配置过滤右侧栏文件树里的 .meta', async () => {
 	)
 })
 
+// Switches are volatile: the row is never remounted, so every host surface stays
+// installed and re-reads its switch at call time.
 const hostNoFileFilter = await runHost({ fileFilter: false })
-await check('fileFilter=false 时不装包装、不过滤', async () => {
-	assert.equal(hostNoFileFilter.server.register, hostNoFileFilter.originalRegister)
-	assert.equal((await hostNoFileFilter.services.fileReferences.list()).length, 2)
+await check('fileFilter=false 时包装仍在、但不再过滤', async () => {
 	assert.equal(hostNoFileFilter.routes.length, 4)
+	assert.equal((await hostNoFileFilter.services.fileReferences.list()).length, 2)
+	assert.equal((await hostNoFileFilter.services.workspaceFiles.list()).entries.length, 2)
 })
 
 const hostBookmarksOff = await runHost({ bookmarks: false })
-await check('bookmarks=false 时只剩 session-delete 的路由', () => {
-	assert.deepEqual(hostBookmarksOff.routes.map((route) => route.path), ['/api/session-admin/delete'])
+await check('bookmarks=false 时书签路由全部拒绝', async () => {
+	const listed = await callRoute(hostBookmarksOff.routes, '/api/browser-bookmarks/list')
+	assert.equal(listed.status, 404)
+	assert.equal(listed.body.error, 'disabled')
+	const added = await callRoute(hostBookmarksOff.routes, '/api/browser-bookmarks/add', { url: 'example.com' })
+	assert.equal(added.status, 404)
+	const removed = await callRoute(hostBookmarksOff.routes, '/api/browser-bookmarks/remove', { id: 'x' })
+	assert.equal(removed.status, 404)
 })
 
-const hostAllOff = await runHost({ fileFilter: false, bookmarks: false, sessionDelete: false })
-await check('三个宿主开关全关时没有任何路由', () => {
-	assert.deepEqual(hostAllOff.routes, [])
-	assert.equal(hostAllOff.server.register, hostAllOff.originalRegister)
+const hostDeleteOff = await runHost({ sessionDelete: false })
+await check('sessionDelete=false 时删除路由拒绝', async () => {
+	const refused = await callDelete(hostDeleteOff.routes, 'session-any')
+	assert.equal(refused.status, 404)
+	assert.equal(refused.body.error, 'disabled')
+})
+
+await check('volatile 开关按当前值生效，不需要重挂这一行', async () => {
+	// A live reference stands in for the Loader's volatile field: flipping it must
+	// change behavior in place, which is the whole point of the volatile switch.
+	let filterOn = false
+	let bookmarksOn = false
+	const hostLive = await runHost({
+		fileFilter: { get: () => filterOn },
+		bookmarks: { get: () => bookmarksOn },
+		sessionDelete: { get: () => false },
+	})
+	const entries = async () => (await hostLive.services.fileReferences.list()).map((item) => item.path)
+	assert.deepEqual(await entries(), ['Assets/a.meta', 'Assets/a.cs'], 'off: nothing is filtered')
+	assert.equal((await callRoute(hostLive.routes, '/api/browser-bookmarks/list')).status, 404)
+	filterOn = true
+	bookmarksOn = true
+	assert.deepEqual(await entries(), ['Assets/a.cs'], 'on: filtering applies without a remount')
+	assert.equal((await callRoute(hostLive.routes, '/api/browser-bookmarks/list')).status, 200)
+	assert.equal((await callDelete(hostLive.routes, 'session-any')).body.error, 'disabled')
 })
 
 // ------------------------------------------------- deleted sessions leave the query
@@ -401,11 +441,35 @@ await check('五个开关都开：包页面配置表单注册在组合包名下'
 await check('五个开关都开：sidebar-swap 挂上了「设置 → 通用」那一行', () => {
 	assert.ok(allOn.slots.some((slot) => slot.name === 'settings.general.item' && slot.id === 'sidebar-swap'))
 })
+await check('上下分栏常驻：自己的「设置 → 通用」行 + 一个子 fiber', () => {
+	assert.ok(allOn.slots.some((slot) => slot.name === 'settings.general.item' && slot.id === 'stack-split'))
+	const feature = allOn.plugins.find((plugin) => plugin.name === 'dsh-gui-tweaks/stackSplit')
+	assert.ok(feature, '上下分栏必须常驻，不受宿主开关影响')
+	assert.deepEqual(feature.inject, ['slots', 'locale'])
+	assert.equal(typeof feature.apply.__test.rowsOf, 'function')
+})
+await check('上下分栏的纯计算：列比例 → 行比例，纵向位移 → clientX', () => {
+	const feature = allOn.plugins.find((plugin) => plugin.name === 'dsh-gui-tweaks/stackSplit')
+	const { fractionsOf, rowsOf, remappedX } = feature.apply.__test
+	assert.deepEqual(fractionsOf('minmax(0, 0.5fr) 0px minmax(0, 0.5fr)'), [0.5, 0.5])
+	// 浏览器读回来的是规范化形状：minmax(0px, …)。认不出它，整个功能就静默失效。
+	assert.deepEqual(fractionsOf('minmax(0px, 0.5fr) 0px minmax(0px, 0.5fr)'), [0.5, 0.5])
+	assert.deepEqual(fractionsOf('minmax(0, 0.2fr) 0px minmax(0, 0.8fr)'), [0.2, 0.8])
+	// 引擎改了形状（多一格、单格、或写了别的单位）：一个都不动。
+	assert.equal(fractionsOf('minmax(0, 1fr)'), null)
+	assert.equal(fractionsOf('minmax(0, 0.5fr) 0px minmax(0, 0.3fr) 0px minmax(0, 0.2fr)'), null)
+	assert.equal(fractionsOf(''), null)
+	assert.equal(rowsOf([0.35, 0.65]), '0.35fr 0px 0.65fr')
+	// 宽 800、高 400：纵向拖 400，等于横向拖 800 —— 也就是把两格各占一半的比例推到底。
+	assert.equal(remappedX(100, 200, 600, 2), 900)
+	assert.equal(remappedX(100, 200, 200, 2), 100)
+})
 await check('五个开关都开：四个浏览器功能各挂一个子 fiber', () => {
 	assert.deepEqual(allOn.mounts.sort(), [
 		'dsh-gui-tweaks/bookmarks',
 		'dsh-gui-tweaks/sessionDelete',
 		'dsh-gui-tweaks/sidebarSwap',
+		'dsh-gui-tweaks/stackSplit',
 		'dsh-gui-tweaks/workspaceReveal',
 	])
 	assert.ok(allOn.labels.some((label) => String(label).includes('config watch')))
@@ -426,7 +490,8 @@ await check('工作区菜单项：从 fiber 读出工作区目录，且不会认
 await check('拨掉书签：只卸书签，不动其他三个', () => {
 	allOn.form.mutate([{ op: 'set', path: ['bookmarks'], value: false }])
 	assert.deepEqual(allOn.disposes, ['dsh-gui-tweaks/bookmarks'])
-	assert.equal(allOn.mounts.length, 4)
+	// 常驻的上下分栏 + 剩下三个功能。
+	assert.equal(allOn.mounts.length, 5)
 })
 
 await check('把剩下的也关掉：全部卸掉且不重复挂载', () => {
@@ -439,19 +504,22 @@ await check('把剩下的也关掉：全部卸掉且不重复挂载', () => {
 		'dsh-gui-tweaks/sidebarSwap',
 		'dsh-gui-tweaks/workspaceReveal',
 	])
-	assert.equal(allOn.mounts.length, 4)
+	assert.equal(allOn.mounts.length, 5)
 })
 
 await check('再打开一个：只补挂它自己', () => {
 	allOn.form.mutate([{ op: 'set', path: ['bookmarks'], value: true }])
-	assert.equal(allOn.mounts.length, 5)
-	assert.equal(allOn.mounts[4], 'dsh-gui-tweaks/bookmarks')
+	assert.equal(allOn.mounts.length, 6)
+	assert.equal(allOn.mounts[5], 'dsh-gui-tweaks/bookmarks')
 })
 
 const allOff = makeClientHarness({ fileFilter: false, bookmarks: false, sessionDelete: false, sidebarSwap: false, workspaceReveal: false })
-await check('五个开关都关：表单仍在，一个浏览器功能都不挂', () => {
-	assert.deepEqual(allOff.mounts, [])
-	assert.deepEqual(allOff.slots, [{ name: 'plugins.bundle.config', key: 'dsh-gui-tweaks' }])
+await check('五个开关都关：表单与上下分栏仍在，一个浏览器功能都不挂', () => {
+	assert.deepEqual(allOff.mounts, ['dsh-gui-tweaks/stackSplit'])
+	assert.deepEqual(allOff.slots.map((slot) => [slot.name, slot.key ?? slot.id, slot.order]), [
+		['plugins.bundle.config', 'dsh-gui-tweaks', undefined],
+		['settings.general.item', 'stack-split', 14],
+	])
 })
 
 // ---------------------------------------------------------------------- report
